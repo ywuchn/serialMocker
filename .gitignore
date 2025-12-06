@@ -26,6 +26,7 @@ dist-ssr
 # Rust
 target/
 Cargo.lock
+*.exe
 
 # Tauri
 src-tauri/target/

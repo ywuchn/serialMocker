@@ -358,40 +358,39 @@ async fn handle_websocket_connection(
 }
 
 fn main() {
-    let serial_manager: SerialManager = Arc::new(Mutex::new(None));
-    let scheduler_state: SchedulerState = Arc::new(Mutex::new(None));
-    
-    // Start WebSocket server in a separate thread with its own Tokio runtime
-    let serial_manager_clone = serial_manager.clone();
-    let scheduler_state_clone = scheduler_state.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
-        rt.spawn(async move {
-            let listener = TcpListener::bind("127.0.0.1:8765").await.expect("Failed to bind WebSocket server");
-            println!("WebSocket server listening on ws://127.0.0.1:8765");
+    tauri::Builder::default()
+        .setup(|_app| {
+            // Initialize state
+            let serial_manager: SerialManager = Arc::new(Mutex::new(None));
+            let scheduler_state: SchedulerState = Arc::new(Mutex::new(None));
             
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let serial_manager_clone = serial_manager_clone.clone();
-                        let scheduler_state_clone = scheduler_state_clone.clone();
-                        tokio::spawn(handle_websocket_connection(
-                            stream,
-                            serial_manager_clone,
-                            scheduler_state_clone,
-                        ));
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to accept connection: {}", e);
+            // Start WebSocket server in Tauri's async runtime
+            let serial_manager_clone = serial_manager.clone();
+            let scheduler_state_clone = scheduler_state.clone();
+            tauri::async_runtime::spawn(async move {
+                let listener = TcpListener::bind("127.0.0.1:8765").await.expect("Failed to bind WebSocket server");
+                println!("WebSocket server listening on ws://127.0.0.1:8765");
+                
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let serial_manager_clone = serial_manager_clone.clone();
+                            let scheduler_state_clone = scheduler_state_clone.clone();
+                            tokio::spawn(handle_websocket_connection(
+                                stream,
+                                serial_manager_clone,
+                                scheduler_state_clone,
+                            ));
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to accept connection: {}", e);
+                        }
                     }
                 }
-            }
-        });
-        // Keep the runtime alive
-        rt.block_on(std::future::pending::<()>());
-    });
-    
-    tauri::Builder::default()
+            });
+            
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
