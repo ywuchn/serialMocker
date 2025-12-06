@@ -1,6 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-
 interface Message {
   timestamp: string;
   type: "send" | "receive" | "system";
@@ -15,10 +12,31 @@ interface MessageConfig {
   data: string;
 }
 
+interface ClientMessage {
+  type: string;
+  id: string;
+  [key: string]: any;
+}
+
+interface ServerMessage {
+  id?: string;
+  type: string;
+  success?: boolean;
+  data?: any;
+  error?: string;
+  timestamp?: string;
+  raw?: number[];
+}
+
 let messages: Message[] = [];
 let isPortOpen = false;
 let isSending = false;
 let configs: MessageConfig[] = [];
+
+// WebSocket connection
+let ws: WebSocket | null = null;
+let pendingRequests = new Map<string, { resolve: (value: any) => void; reject: (error: any) => void }>();
+let requestIdCounter = 0;
 
 // DOM elements
 const portSelect = document.getElementById("port-select") as HTMLSelectElement;
@@ -39,8 +57,95 @@ const configCancelBtn = document.getElementById("config-cancel-btn") as HTMLButt
 const configSaveBtn = document.getElementById("config-save-btn") as HTMLButtonElement;
 const configLoadBtn = document.getElementById("config-load-btn") as HTMLButtonElement;
 
+// WebSocket functions
+function connectWebSocket(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      resolve();
+      return;
+    }
+
+    ws = new WebSocket("ws://127.0.0.1:8765");
+
+    ws.onopen = () => {
+      console.log("WebSocket connected");
+      resolve();
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg: ServerMessage = JSON.parse(event.data);
+        handleServerMessage(msg);
+      } catch (e) {
+        console.error("Failed to parse server message:", e);
+      }
+    };
+
+    ws.onerror = (error) => {
+      console.error("WebSocket error:", error);
+      reject(error);
+    };
+
+    ws.onclose = () => {
+      console.log("WebSocket closed, reconnecting...");
+      ws = null;
+      setTimeout(() => {
+        connectWebSocket().catch(console.error);
+      }, 1000);
+    };
+  });
+}
+
+function handleServerMessage(msg: ServerMessage) {
+  if (msg.id && pendingRequests.has(msg.id)) {
+    // This is a response to a request
+    const { resolve, reject } = pendingRequests.get(msg.id)!;
+    pendingRequests.delete(msg.id);
+
+    if (msg.type === "response") {
+      if (msg.success) {
+        resolve(msg.data);
+      } else {
+        reject(new Error(msg.error || "Unknown error"));
+      }
+    }
+  } else if (msg.type === "serial-receive" || msg.type === "serial-send") {
+    // This is an event
+    addMessage({
+      timestamp: msg.timestamp || new Date().toISOString(),
+      type: msg.type === "serial-send" ? "send" : "receive",
+      data: msg.data || "",
+    });
+  }
+}
+
+function sendRequest(message: ClientMessage): Promise<any> {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectWebSocket()
+        .then(() => sendRequest(message))
+        .then(resolve)
+        .catch(reject);
+      return;
+    }
+
+    const id = `req_${++requestIdCounter}_${Date.now()}`;
+    message.id = id;
+
+    pendingRequests.set(id, { resolve, reject });
+
+    try {
+      ws.send(JSON.stringify(message));
+    } catch (e) {
+      pendingRequests.delete(id);
+      reject(e);
+    }
+  });
+}
+
 // Initialize
 async function init() {
+  await connectWebSocket();
   await refreshPorts();
   loadConfigsFromStorage();
   
@@ -55,52 +160,35 @@ async function init() {
   configSaveBtn.addEventListener("click", handleConfigSave);
   configLoadBtn.addEventListener("click", handleConfigLoad);
   
-  // Listen to serial events
-  try {
-    await listen("serial-send", (event: any) => {
-      addMessage({
-        timestamp: event.payload?.timestamp || new Date().toISOString(),
-        type: "send",
-        data: event.payload?.data || "",
-      });
-    });
-  } catch (err) {
-    console.error("Failed to listen to serial-send:", err);
-  }
-  
-  try {
-    await listen("serial-receive", (event: any) => {
-      addMessage({
-        timestamp: event.payload?.timestamp || new Date().toISOString(),
-        type: "receive",
-        data: event.payload?.data || "",
-      });
-    });
-  } catch (err) {
-    console.error("Failed to listen to serial-receive:", err);
-  }
-  
   // Check port status periodically
   setInterval(async () => {
-    const open = await invoke<boolean>("is_port_open");
-    if (open !== isPortOpen) {
-      isPortOpen = open;
-      updateUI();
+    try {
+      const open = await sendRequest({ type: "is_port_open", id: "" });
+      if (open !== isPortOpen) {
+        isPortOpen = open;
+        updateUI();
+      }
+    } catch (e) {
+      console.error("Failed to check port status:", e);
     }
-    
-    const sending = await invoke<boolean>("is_sending");
-    if (sending !== isSending) {
-      isSending = sending;
-      updateUI();
+
+    try {
+      const sending = await sendRequest({ type: "is_sending", id: "" });
+      if (sending !== isSending) {
+        isSending = sending;
+        updateUI();
+      }
+    } catch (e) {
+      console.error("Failed to check sending status:", e);
     }
   }, 100);
 }
 
 async function refreshPorts() {
   try {
-    const ports = await invoke<string[]>("list_ports");
+    const ports = await sendRequest({ type: "list_ports", id: "" });
     portSelect.innerHTML = '<option value="">选择串口</option>';
-    ports.forEach((port) => {
+    ports.forEach((port: string) => {
       const option = document.createElement("option");
       option.value = port;
       option.textContent = port;
@@ -114,7 +202,7 @@ async function refreshPorts() {
 async function handleOpenPort() {
   if (isPortOpen) {
     try {
-      await invoke("close_port");
+      await sendRequest({ type: "close_port", id: "" });
       addMessage({
         timestamp: new Date().toISOString(),
         type: "system",
@@ -136,12 +224,14 @@ async function handleOpenPort() {
       const parity = paritySelect.value;
       const stopBits = parseInt(stopBitsSelect.value);
       
-      await invoke("open_port", {
-        portName,
-        baudRate,
-        dataBits,
-        parity,
-        stopBits,
+      await sendRequest({
+        type: "open_port",
+        id: "",
+        port_name: portName,
+        baud_rate: baudRate,
+        data_bits: dataBits,
+        parity: parity,
+        stop_bits: stopBits,
       });
       
       addMessage({
@@ -158,7 +248,7 @@ async function handleOpenPort() {
 async function handleSend() {
   if (isSending) {
     try {
-      await invoke("stop_sending");
+      await sendRequest({ type: "stop_sending", id: "" });
       addMessage({
         timestamp: new Date().toISOString(),
         type: "system",
@@ -197,9 +287,11 @@ async function handleSend() {
           data: c.data,
         }));
       
-      await invoke("start_sending", {
+      await sendRequest({
+        type: "start_sending",
+        id: "",
         configs: regularConfigs,
-        repeatConfigs,
+        repeat_configs: repeatConfigs,
       });
       
       addMessage({
@@ -226,7 +318,6 @@ function updateUI() {
 }
 
 function addMessage(message: Message) {
-  console.log("Adding message:", message);
   messages.push(message);
   renderMessages();
 }
@@ -277,7 +368,9 @@ async function handleSaveMessages() {
   if (!filePath) return;
   
   try {
-    await invoke<string>("save_messages", {
+    await sendRequest({
+      type: "save_messages",
+      id: "",
       messages: messages.map((msg) => ({
         timestamp: msg.timestamp,
         type: msg.type,
@@ -374,7 +467,9 @@ async function handleConfigSave() {
   if (!filePath) return;
   
   try {
-    await invoke<string>("save_config_file", {
+    await sendRequest({
+      type: "save_config_file",
+      id: "",
       configs: configs
         .filter((c) => !c.is_repeat && c.enabled)
         .map((c) => ({
@@ -382,7 +477,7 @@ async function handleConfigSave() {
           time_ms: c.time_ms,
           data: c.data,
         })),
-      repeatConfigs: configs
+      repeat_configs: configs
         .filter((c) => c.is_repeat && c.enabled && c.interval_ms > 0)
         .map((c) => ({
           enabled: true,
@@ -404,49 +499,49 @@ async function handleConfigLoad() {
   }
   
   try {
-    const filePath = await invoke<string>("load_config_file");
+    const filePath = prompt("请输入配置文件路径:", "config.json");
+    if (!filePath) return;
+
+    const configFile = await sendRequest({
+      type: "load_config_file",
+      id: "",
+      path: filePath,
+    });
     
-    if (filePath) {
-      const configFile = await invoke<any>("load_config_file", {
-        path: filePath,
+    configs = [];
+    
+    // Load regular configs
+    if (configFile.configs) {
+      configFile.configs.forEach((c: any) => {
+        configs.push({
+          enabled: c.enabled !== false,
+          time_ms: c.time_ms || 0,
+          is_repeat: false,
+          interval_ms: 1000,
+          data: c.data || "",
+        });
       });
-      
-      configs = [];
-      
-      // Load regular configs
-      if (configFile.configs) {
-        configFile.configs.forEach((c: any) => {
-          configs.push({
-            enabled: c.enabled !== false,
-            time_ms: c.time_ms || 0,
-            is_repeat: false,
-            interval_ms: 1000,
-            data: c.data || "",
-          });
-        });
-      }
-      
-      // Load repeat configs
-      if (configFile.repeat_configs) {
-        configFile.repeat_configs.forEach((c: any) => {
-          configs.push({
-            enabled: c.enabled !== false,
-            time_ms: c.start_time_ms || 0,
-            is_repeat: true,
-            interval_ms: c.interval_ms || 1000,
-            data: c.data || "",
-          });
-        });
-      }
-      
-      renderConfigTable();
-      saveConfigsToStorage();
-      alert("加载成功");
     }
+    
+    // Load repeat configs
+    if (configFile.repeat_configs) {
+      configFile.repeat_configs.forEach((c: any) => {
+        configs.push({
+          enabled: c.enabled !== false,
+          time_ms: c.start_time_ms || 0,
+          is_repeat: true,
+          interval_ms: c.interval_ms || 1000,
+          data: c.data || "",
+        });
+      });
+    }
+    
+    renderConfigTable();
+    saveConfigsToStorage();
+    alert("加载成功");
   } catch (error) {
     alert(`加载失败: ${error}`);
   }
 }
 
 init();
-

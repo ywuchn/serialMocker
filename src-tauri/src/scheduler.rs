@@ -1,15 +1,14 @@
 use crate::config::{MessageConfig, RepeatConfig};
 use crate::serial::SerialPortManager;
-use serde_json::json;
+use crate::websocket::{WsSender, create_event, ServerMessagePayload, send_message};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager};
 
 pub struct Scheduler {
     configs: Vec<MessageConfig>,
     repeat_configs: Vec<RepeatConfig>,
     serial_manager: Arc<Mutex<Option<SerialPortManager>>>,
-    app_handle: AppHandle,
+    ws_sender: WsSender,
     stop_flag: Arc<Mutex<bool>>,
     running: Arc<Mutex<bool>>,
 }
@@ -19,13 +18,13 @@ impl Scheduler {
         configs: Vec<MessageConfig>,
         repeat_configs: Vec<RepeatConfig>,
         serial_manager: Arc<Mutex<Option<SerialPortManager>>>,
-        app_handle: AppHandle,
+        ws_sender: WsSender,
     ) -> Self {
         Self {
             configs: configs.into_iter().filter(|c| c.enabled).collect(),
             repeat_configs: repeat_configs.into_iter().filter(|c| c.enabled).collect(),
             serial_manager,
-            app_handle,
+            ws_sender,
             stop_flag: Arc::new(Mutex::new(false)),
             running: Arc::new(Mutex::new(false)),
         }
@@ -38,13 +37,13 @@ impl Scheduler {
         let configs = self.configs.clone();
         let repeat_configs = self.repeat_configs.clone();
         let serial_manager = self.serial_manager.clone();
-        let app_handle = self.app_handle.clone();
+        let ws_sender = self.ws_sender.clone();
         let stop_flag = self.stop_flag.clone();
         
         // Handle scheduled sends
         let configs_clone = configs.clone();
         let serial_manager_clone = serial_manager.clone();
-        let app_handle_clone = app_handle.clone();
+        let ws_sender_clone = ws_sender.clone();
         let stop_flag_clone = stop_flag.clone();
         tokio::spawn(async move {
             for config in configs_clone {
@@ -64,7 +63,7 @@ impl Scheduler {
                 // Parse hex data
                 let data = parse_hex_data(&config.data);
                 if !data.is_empty() {
-                    send_data_internal(&serial_manager_clone, &app_handle_clone, data).await;
+                    send_data_internal(&serial_manager_clone, &ws_sender_clone, data).await;
                 }
             }
         });
@@ -72,7 +71,7 @@ impl Scheduler {
         // Handle repeat sends
         for repeat_config in repeat_configs {
             let serial_manager_clone = serial_manager.clone();
-            let app_handle_clone = app_handle.clone();
+            let ws_sender_clone = ws_sender.clone();
             let stop_flag_clone = stop_flag.clone();
             let data_str = repeat_config.data.clone();
             let start_time_ms = repeat_config.start_time_ms;
@@ -91,7 +90,7 @@ impl Scheduler {
                     
                     let data = parse_hex_data(&data_str);
                     if !data.is_empty() {
-                        send_data_internal(&serial_manager_clone, &app_handle_clone, data).await;
+                        send_data_internal(&serial_manager_clone, &ws_sender_clone, data).await;
                     }
                     
                     tokio::time::sleep(tokio::time::Duration::from_millis(interval_ms)).await;
@@ -119,7 +118,7 @@ fn parse_hex_data(hex_str: &str) -> Vec<u8> {
 
 async fn send_data_internal(
     serial_manager: &Arc<Mutex<Option<SerialPortManager>>>,
-    app_handle: &AppHandle,
+    ws_sender: &WsSender,
     data: Vec<u8>,
 ) {
     let manager = serial_manager.lock().await;
@@ -141,25 +140,12 @@ async fn send_data_internal(
             }
         });
         
-        let event_payload = json!({
-            "timestamp": timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "data": hex_data,
-            "raw": data
+        let payload = create_event(ServerMessagePayload::SerialSend {
+            timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            data: hex_data,
+            raw: data,
         });
         
-        // Try to emit to all windows
-        if let Some(window) = app_handle.get_webview_window("main") {
-            if let Err(e) = window.emit("serial-send", event_payload.clone()) {
-                eprintln!("Failed to emit to main window: {}, trying app_handle.emit", e);
-                if let Err(e2) = app_handle.emit("serial-send", event_payload) {
-                    eprintln!("Failed to emit via app_handle: {}", e2);
-                }
-            }
-        } else {
-            if let Err(e) = app_handle.emit("serial-send", event_payload) {
-                eprintln!("Failed to emit serial-send event via app_handle: {}", e);
-            }
-        }
+        send_message(ws_sender, payload).await;
     }
 }
-
