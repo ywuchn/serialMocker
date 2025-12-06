@@ -1,0 +1,1 @@
+{"main-capability":{"identifier":"main-capability","description":"Main window capability with event listening permissions","local":true,"windows":["main"],"permissions":["core:default","core:event:allow-listen","core:event:default"]}}
