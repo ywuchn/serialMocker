@@ -7,10 +7,11 @@ mod scheduler;
 mod websocket;
 
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
+use tauri::{Manager, WindowEvent, Emitter};
 
 use serial::SerialPortManager;
 use config::{MessageConfig, RepeatConfig};
@@ -296,6 +297,47 @@ async fn handle_client_message(
     send_message(&ws_sender, response).await;
 }
 
+#[cfg(windows)]
+fn init_winsock() -> Result<(), Box<dyn std::error::Error>> {
+    use windows_sys::Win32::Networking::WinSock::{WSAStartup, WSADATA};
+    
+    unsafe {
+        let mut wsa_data: WSADATA = std::mem::zeroed();
+        // MAKEWORD(2, 2) = (2 << 8) | 2 = 0x0202 = 514
+        let version: u16 = (2 << 8) | 2;
+        let result = WSAStartup(version, &mut wsa_data);
+        if result != 0 {
+            return Err(format!("WSAStartup failed with error: {}", result).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn init_winsock() -> Result<(), Box<dyn std::error::Error>> {
+    // No-op on non-Windows platforms
+    Ok(())
+}
+
+// Try to bind to a port, starting from start_port and trying up to max_attempts ports
+async fn find_available_port(start_port: u16, max_attempts: u16) -> Result<(TcpListener, u16), String> {
+    for i in 0..max_attempts {
+        let port = start_port + i;
+        match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
+            Ok(listener) => {
+                return Ok((listener, port));
+            }
+            Err(e) => {
+                if i == max_attempts - 1 {
+                    return Err(format!("Failed to find available port after {} attempts. Last error: {}", max_attempts, e));
+                }
+                eprintln!("Port {} is in use, trying next port...", port);
+            }
+        }
+    }
+    Err("Failed to find available port".to_string())
+}
+
 async fn handle_websocket_connection(
     stream: tokio::net::TcpStream,
     serial_manager: SerialManager,
@@ -358,36 +400,84 @@ async fn handle_websocket_connection(
 }
 
 fn main() {
+    // Initialize Winsock on Windows before any socket operations
+    if let Err(e) = init_winsock() {
+        eprintln!("Failed to initialize Winsock: {}", e);
+        return;
+    }
+    
+    // Create shutdown signal channel
+    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    
     tauri::Builder::default()
-        .setup(|_app| {
+        .setup(move |app| {
             // Initialize state
             let serial_manager: SerialManager = Arc::new(Mutex::new(None));
             let scheduler_state: SchedulerState = Arc::new(Mutex::new(None));
             
+            // Clone shutdown receiver for WebSocket server
+            let mut shutdown_rx = shutdown_tx.subscribe();
+            let shutdown_tx_for_exit = shutdown_tx.clone();
+            
             // Start WebSocket server in Tauri's async runtime
             let serial_manager_clone = serial_manager.clone();
             let scheduler_state_clone = scheduler_state.clone();
+            let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let listener = TcpListener::bind("127.0.0.1:8765").await.expect("Failed to bind WebSocket server");
-                println!("WebSocket server listening on ws://127.0.0.1:8765");
+                // Try to find an available port starting from 8765
+                let (listener, port) = match find_available_port(8765, 10).await {
+                    Ok((listener, port)) => {
+                        println!("WebSocket server listening on ws://127.0.0.1:{}", port);
+                        (listener, port)
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to start WebSocket server: {}", e);
+                        return;
+                    }
+                };
+                
+                // Emit the port number to the frontend
+                let _ = app_handle.emit("websocket-port", port);
                 
                 loop {
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            let serial_manager_clone = serial_manager_clone.clone();
-                            let scheduler_state_clone = scheduler_state_clone.clone();
-                            tokio::spawn(handle_websocket_connection(
-                                stream,
-                                serial_manager_clone,
-                                scheduler_state_clone,
-                            ));
+                    tokio::select! {
+                        // Check for shutdown signal
+                        _ = shutdown_rx.recv() => {
+                            println!("WebSocket server shutting down...");
+                            break;
                         }
-                        Err(e) => {
-                            eprintln!("Failed to accept connection: {}", e);
+                        // Accept new connections
+                        result = listener.accept() => {
+                            match result {
+                                Ok((stream, _)) => {
+                                    let serial_manager_clone = serial_manager_clone.clone();
+                                    let scheduler_state_clone = scheduler_state_clone.clone();
+                                    tokio::spawn(handle_websocket_connection(
+                                        stream,
+                                        serial_manager_clone,
+                                        scheduler_state_clone,
+                                    ));
+                                }
+                                Err(e) => {
+                                    eprintln!("Failed to accept connection: {}", e);
+                                }
+                            }
                         }
                     }
                 }
+                println!("WebSocket server stopped");
             });
+            
+            // Handle application exit - listen for window close events
+            let shutdown_tx_exit = shutdown_tx_for_exit.clone();
+            if let Some(window) = app.get_webview_window("main") {
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { .. } = event {
+                        println!("Application closing, shutting down WebSocket server...");
+                        let _ = shutdown_tx_exit.send(());
+                    }
+                });
+            }
             
             Ok(())
         })
